@@ -3,7 +3,7 @@ package com.criteo.nosql.casspoke.cassandra;
 import com.criteo.nosql.casspoke.discovery.Service;
 import io.prometheus.client.Gauge;
 import io.prometheus.client.Summary;
-import com.datastax.driver.core.Host;
+import com.datastax.oss.driver.api.core.metadata.Node;
 
 import java.net.InetSocketAddress;
 import java.util.Map;
@@ -35,27 +35,32 @@ public class CassandraMetrics implements AutoCloseable
         this.clusterName = service.getClusterName();
     }
 
-    public void updateAvailability(Map<Host, Boolean> availabilities) {
+    public void updateAvailability(Map<Node, Boolean> availabilities) {
         availabilities.forEach((host, availability) -> {
-            UP      .labels(clusterName, host.getAddress().getHostAddress(), host.getRack(), host.getDatacenter())
+            UP      .labels(clusterName, address(host), host.getRack(), host.getDatacenter())
                     .set(availability ? 1 : 0);
         });
     }
 
-    public void updateGetLatency(final Map<Host, Long> latencies)
+    public void updateGetLatency(final Map<Node, Long> latencies)
     {
         latencies.forEach((host, latency) -> {
-            LATENCY .labels(clusterName, host.getAddress().getHostAddress(), host.getRack(), "get", host.getDatacenter())
+            LATENCY .labels(clusterName, address(host), host.getRack(), "get", host.getDatacenter())
                     .observe(latency);
         });
     }
 
-    public void updateSetLatency(final Map<Host, Long> latencies)
+    public void updateSetLatency(final Map<Node, Long> latencies)
     {
         latencies.forEach((host, latency) -> {
-            LATENCY .labels(clusterName, host.getAddress().getHostAddress(), host.getRack(), "set", host.getDatacenter())
+            LATENCY .labels(clusterName, address(host), host.getRack(), "set", host.getDatacenter())
                     .observe(latency);
         });
+    }
+
+    // Same value as driver 3.x Host.getAddress(): the IP of the node's endpoint
+    private static String address(Node host) {
+        return ((InetSocketAddress) host.getEndPoint().resolve()).getAddress().getHostAddress();
     }
 
     public void close() {

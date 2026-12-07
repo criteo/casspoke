@@ -2,85 +2,93 @@ package com.criteo.nosql.casspoke.cassandra;
 
 import com.criteo.nosql.casspoke.config.Config;
 import com.criteo.nosql.casspoke.discovery.Service;
-import com.datastax.driver.core.*;
-import com.datastax.driver.core.utils.UUIDs;
+import com.datastax.oss.driver.api.core.CqlSession;
+import com.datastax.oss.driver.api.core.CqlSessionBuilder;
+import com.datastax.oss.driver.api.core.DefaultConsistencyLevel;
+import com.datastax.oss.driver.api.core.auth.AuthProvider;
+import com.datastax.oss.driver.api.core.config.DefaultDriverOption;
+import com.datastax.oss.driver.api.core.config.DriverConfigLoader;
+import com.datastax.oss.driver.api.core.config.DriverExecutionProfile;
+import com.datastax.oss.driver.api.core.cql.BoundStatement;
+import com.datastax.oss.driver.api.core.metadata.Node;
+import com.datastax.oss.driver.api.core.uuid.Uuids;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.net.ssl.SSLContext;
 import java.net.InetSocketAddress;
+import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 public class CassandraMonitor implements AutoCloseable {
     private static final Logger logger = LoggerFactory.getLogger(CassandraMonitor.class);
 
     private final Service service;
-    private final Cluster cluster;
     private final WhiteLBPolicy lbPolicy;
     private final int timeoutInMs;
-    private final Session session;
-    private final UUID sessionId = UUIDs.random();
+    private final CqlSession session;
+    private final UUID sessionId = Uuids.random();
     private final BoundStatement setRequest;
     private final BoundStatement getRequest;
 
-    private CassandraMonitor(final Service service, final Cluster cluster, final WhiteLBPolicy lbPolicy, final int timeoutInMs) {
+    private CassandraMonitor(final Service service, final CqlSession session, final WhiteLBPolicy lbPolicy, final int timeoutInMs) {
         this.service = service;
-        this.cluster = cluster;
+        this.session = session;
         this.lbPolicy = lbPolicy;
         this.timeoutInMs = timeoutInMs;
-        this.session = cluster.connect();
         this.setRequest = this.session.prepare("INSERT INTO system_traces.events (session_id, event_id, activity, source)" +
                                                 "VALUES (?, now(), 'casspoke set latency measure', '127.0.0.1' ) USING TTL 60 ;")
-                .setConsistencyLevel(ConsistencyLevel.ONE)
-                .bind(this.sessionId);
+                .bind(this.sessionId)
+                .setConsistencyLevel(DefaultConsistencyLevel.ONE);
 
         this.getRequest = this.session.prepare("SELECT * FROM system.local LIMIT 1")
-                .setConsistencyLevel(ConsistencyLevel.ONE)
-                .bind();
+                .bind()
+                .setConsistencyLevel(DefaultConsistencyLevel.ONE);
     }
 
     public static Optional<CassandraMonitor> fromNodes(boolean useSsl,
                                                        final Service service,
                                                        Set<InetSocketAddress> endPoints,
-                                                       int timeoutInMs, Consumer<Host> onHostRemoval,
+                                                       int timeoutInMs, Consumer<Node> onHostRemoval,
                                                        Optional<AuthProvider> authProvider) {
         if (endPoints.isEmpty()) {
             return Optional.empty();
         }
 
         try {
-            final PoolingOptions poolingOptions = new PoolingOptions()
-                    .setConnectionsPerHost(HostDistance.LOCAL, 1, 2)
-                    .setConnectionsPerHost(HostDistance.REMOTE, 1, 2)
-                    .setHeartbeatIntervalSeconds(20)
-                    .setPoolTimeoutMillis((int) TimeUnit.SECONDS.toMillis(30));
+            // Same settings as with driver 3.x. Driver 4.x has no min/max pool size
+            // (1..2 in 3.x) nor pool timeout: the pool has a fixed size of 1.
+            final DriverConfigLoader configLoader = DriverConfigLoader.programmaticBuilder()
+                    .withInt(DefaultDriverOption.CONNECTION_POOL_LOCAL_SIZE, 1)
+                    .withInt(DefaultDriverOption.CONNECTION_POOL_REMOTE_SIZE, 1)
+                    .withDuration(DefaultDriverOption.HEARTBEAT_INTERVAL, Duration.ofSeconds(20))
+                    .withClass(DefaultDriverOption.LOAD_BALANCING_POLICY_CLASS, WhiteLBPolicy.class)
+                    .withDuration(DefaultDriverOption.CONNECTION_CONNECT_TIMEOUT, Duration.ofSeconds(30))
+                    .withBoolean(DefaultDriverOption.SOCKET_TCP_NODELAY, true)
+                    .withBoolean(DefaultDriverOption.SOCKET_KEEP_ALIVE, true)
+                    .withDuration(DefaultDriverOption.REQUEST_TIMEOUT, Duration.ofMillis(timeoutInMs))
+                    .withBoolean(DefaultDriverOption.SOCKET_REUSE_ADDRESS, true)
+                    .withInt(DefaultDriverOption.SOCKET_LINGER_INTERVAL, timeoutInMs)
+                    .build();
 
-            final WhiteLBPolicy lbPolicy = new WhiteLBPolicy(onHostRemoval);
-
-            final Cluster.Builder clusterBuilder = Cluster.builder()
-                    .addContactPointsWithPorts(endPoints)
-                    .withPoolingOptions(poolingOptions)
-                    .withLoadBalancingPolicy(lbPolicy)
-                    .withSocketOptions(new SocketOptions()
-                            .setConnectTimeoutMillis((int) TimeUnit.SECONDS.toMillis(30))
-                            .setTcpNoDelay(true)
-                            .setKeepAlive(true)
-                            .setReadTimeoutMillis(timeoutInMs)
-                            .setReuseAddress(true)
-                            .setSoLinger(timeoutInMs)
-                    );
+            final CqlSessionBuilder sessionBuilder = CqlSession.builder()
+                    .addContactPoints(endPoints)
+                    .withConfigLoader(configLoader);
 
             if (authProvider.isPresent()) {
-                clusterBuilder.withAuthProvider(authProvider.get());
+                sessionBuilder.withAuthProvider(authProvider.get());
             }
 
             if (useSsl) {
-                clusterBuilder.withSSL();
+                sessionBuilder.withSslContext(SSLContext.getDefault());
             }
 
-            final Cluster cluster = clusterBuilder.build();
-            return Optional.of(new CassandraMonitor(service, cluster, lbPolicy, timeoutInMs));
+            final CqlSession session = sessionBuilder.build();
+            final WhiteLBPolicy lbPolicy = (WhiteLBPolicy) session.getContext()
+                    .getLoadBalancingPolicy(DriverExecutionProfile.DEFAULT_NAME);
+            lbPolicy.setOnHostRemoved(onHostRemoval);
+            return Optional.of(new CassandraMonitor(service, session, lbPolicy, timeoutInMs));
         } catch (Exception e) {
             logger.error("Cannot create connection to cluster", e);
             return Optional.empty();
@@ -88,13 +96,12 @@ public class CassandraMonitor implements AutoCloseable {
 
     }
 
-    public Map<Host, Boolean> collectAvailability() {
+    public Map<Node, Boolean> collectAvailability() {
 
-        final Map<Host, Boolean> availabilities = new HashMap<>();
+        final Map<Node, Boolean> availabilities = new HashMap<>();
 
-        final Session.State state = session.getState();
-        for (Host host : cluster.getMetadata().getAllHosts()) {
-            final int connections = state.getOpenConnections(host);
+        for (Node host : session.getMetadata().getNodes().values()) {
+            final int connections = host.getOpenConnections();
             availabilities.put(host, connections > 0);
             logger.debug("%s connections=%d\n", host, connections);
         }
@@ -102,9 +109,9 @@ public class CassandraMonitor implements AutoCloseable {
         return availabilities;
     }
 
-    public Map<Host, Long> collectGetLatencies() {
-        final Map<Host, Long> getLatencies = new HashMap<>();
-        for (int count = cluster.getMetadata().getAllHosts().size(); count > 0; count--) {
+    public Map<Node, Long> collectGetLatencies() {
+        final Map<Node, Long> getLatencies = new HashMap<>();
+        for (int count = session.getMetadata().getNodes().size(); count > 0; count--) {
 
             long duration = timeoutInMs;
             try {
@@ -114,16 +121,16 @@ public class CassandraMonitor implements AutoCloseable {
             } catch (Exception e) {
                 logger.error("Error while reading from {} ", lbPolicy.theLastTargetedHost.get(), e);
             }
-            final Host host = lbPolicy.theLastTargetedHost.get();
+            final Node host = lbPolicy.theLastTargetedHost.get();
             getLatencies.put(host, duration);
         }
         return getLatencies;
     }
 
-    public Map<Host, Long> collectSetLatencies() {
-        final Map<Host, Long> setLatencies = new HashMap<>();
+    public Map<Node, Long> collectSetLatencies() {
+        final Map<Node, Long> setLatencies = new HashMap<>();
 
-        for (int count = cluster.getMetadata().getAllHosts().size(); count > 0; count--) {
+        for (int count = session.getMetadata().getNodes().size(); count > 0; count--) {
 
             long duration = timeoutInMs;
             try {
@@ -134,7 +141,7 @@ public class CassandraMonitor implements AutoCloseable {
                 logger.error("Error while writing to {} ", lbPolicy.theLastTargetedHost.get(), e);
             }
 
-            final Host host = lbPolicy.theLastTargetedHost.get();
+            final Node host = lbPolicy.theLastTargetedHost.get();
             setLatencies.put(host, duration);
         }
         return setLatencies;
@@ -142,7 +149,7 @@ public class CassandraMonitor implements AutoCloseable {
 
     @Override
     public void close() {
-        if (cluster != null) cluster.close();
+        if (session != null) session.close();
     }
 
 }

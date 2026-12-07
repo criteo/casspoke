@@ -1,10 +1,12 @@
 package com.criteo.nosql.casspoke.cassandra;
 
-import com.datastax.driver.core.Cluster;
-import com.datastax.driver.core.Host;
-import com.datastax.driver.core.HostDistance;
-import com.datastax.driver.core.Statement;
-import com.datastax.driver.core.policies.LoadBalancingPolicy;
+import com.datastax.oss.driver.api.core.context.DriverContext;
+import com.datastax.oss.driver.api.core.loadbalancing.LoadBalancingPolicy;
+import com.datastax.oss.driver.api.core.loadbalancing.NodeDistance;
+import com.datastax.oss.driver.api.core.metadata.EndPoint;
+import com.datastax.oss.driver.api.core.metadata.Node;
+import com.datastax.oss.driver.api.core.session.Request;
+import com.datastax.oss.driver.api.core.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -29,37 +31,49 @@ public class WhiteLBPolicy implements LoadBalancingPolicy {
     private static final Logger logger = LoggerFactory.getLogger(WhiteLBPolicy.class);
 
     // TODO: It is clearly NOT thread safe !!!
-    public final AtomicReference<Host> theLastTargetedHost = new AtomicReference<>();
+    public final AtomicReference<Node> theLastTargetedHost = new AtomicReference<>();
 
-    private final List<Host> liveHosts = new ArrayList<>();
+    private final List<Node> liveHosts = new ArrayList<>();
     private final AtomicInteger index = new AtomicInteger();
-    private final Consumer<Host> onHostRemoved;
+    // Last known address of each node. Driver 4.x keeps the same Node when its
+    // IP changes (it is keyed by host_id) and never calls onRemove for it.
+    private final Map<Node, EndPoint> endPoints = new HashMap<>();
+    // volatile: set by the main thread after the session is built, read by the
+    // driver admin thread in onUp/onRemove. Without it, the admin thread may
+    // never see the callback and would silently skip clearing the metrics.
+    private volatile Consumer<Node> onHostRemoved;
+    // volatile: set in init and read in onAdd, which takes no lock, both
+    // called by driver admin threads.
+    private volatile DistanceReporter distanceReporter;
 
     /**
      * Creates a load balancing policy that picks host to query in a round robin
      * fashion (on all the hosts of the Cassandra cluster).
+     * <p/>
+     * Driver 4.x instantiates the policy itself, by reflection, with this
+     * signature. The removal callback is set afterwards with
+     * {@link #setOnHostRemoved(Consumer)}.
      */
-    public WhiteLBPolicy(Consumer<Host> onHostRemoved) {
+    public WhiteLBPolicy(DriverContext context, String profileName) {
+    }
+
+    public void setOnHostRemoved(Consumer<Node> onHostRemoved) {
         this.onHostRemoved = onHostRemoved;
     }
 
-    @Override
-    synchronized public void init(Cluster cluster, Collection<Host> hosts) {
-        this.liveHosts.addAll(hosts);
-        this.index.set(0);
-    }
-
     /**
-     * Return the HostDistance for the provided host.
-     * <p/>
-     * This policy consider all nodes as local.
-     *
-     * @param host the host of which to return the distance of.
-     * @return the HostDistance to {@code host}.
+     * This policy consider all nodes as local: driver 4.x has no distance()
+     * method, the distance is reported for each node instead.
      */
     @Override
-    public HostDistance distance(Host host) {
-        return HostDistance.LOCAL;
+    synchronized public void init(Map<UUID, Node> nodes, DistanceReporter distanceReporter) {
+        this.distanceReporter = distanceReporter;
+        for (Node node : nodes.values()) {
+            distanceReporter.setDistance(node, NodeDistance.LOCAL);
+            endPoints.put(node, node.getEndPoint());
+        }
+        this.liveHosts.addAll(nodes.values());
+        this.index.set(0);
     }
 
     /**
@@ -69,46 +83,68 @@ public class WhiteLBPolicy implements LoadBalancingPolicy {
      * call to this method, the {@code i}th host of the plans returned will cycle
      * over all the hosts of the cluster in a round-robin fashion.
      *
-     * @param loggedKeyspace the keyspace currently logged in on for this
-     *                       query.
-     * @param statement      the query for which to build the plan.
-     * @return a new query plan, i.e. an iterator indicating which host to
+     * @param request the query for which to build the plan.
+     * @param session the session that is executing the request.
+     * @return a new query plan, i.e. a queue indicating which host to
      * try first for querying, which one to use as failover, etc...
      */
     @Override
-    synchronized public Iterator<Host> newQueryPlan(String loggedKeyspace, Statement statement) {
+    synchronized public Queue<Node> newQueryPlan(Request request, Session session) {
 
         final int startIdx = index.getAndIncrement();
         // Overflow protection
         if (startIdx > Integer.MAX_VALUE - 10000)
             index.set(0);
 
-        final Host host = liveHosts.get(startIdx % liveHosts.size());
+        final Node host = liveHosts.get(startIdx % liveHosts.size());
         theLastTargetedHost.set(host); // TODO: not thread safe !!!
-        return Collections.singleton(host).iterator();
+        return new ArrayDeque<>(Collections.singleton(host));
     }
 
+    /**
+     * A node that comes back up with another address is handled like a removal
+     * of its old address, as driver 3.x did (it removed the old host).
+     */
     @Override
-    synchronized public void onUp(Host host) {
-        if (!liveHosts.contains(host)) {
-            liveHosts.add(host);
+    public void onUp(Node host) {
+        final EndPoint previous;
+        synchronized (this) {
+            if (!liveHosts.contains(host)) {
+                liveHosts.add(host);
+            }
+            previous = endPoints.put(host, host.getEndPoint());
+        }
+        if (previous != null && !previous.equals(host.getEndPoint())) {
+            logger.info("Node {} changed address from {} to {}", host.getHostId(), previous, host.getEndPoint());
+            notifyRemoved(host);
         }
     }
 
     @Override
-    synchronized public void onDown(Host host) {
+    synchronized public void onDown(Node host) {
         liveHosts.remove(host);
     }
 
     @Override
-    public void onAdd(Host host) {
+    public void onAdd(Node host) {
+        distanceReporter.setDistance(host, NodeDistance.LOCAL);
         onUp(host);
     }
 
     @Override
-    public void onRemove(Host host) {
+    public void onRemove(Node host) {
         onDown(host);
-        onHostRemoved.accept(host);
+        synchronized (this) {
+            endPoints.remove(host);
+        }
+        notifyRemoved(host);
+    }
+
+    private void notifyRemoved(Node host) {
+        final Consumer<Node> callback = onHostRemoved;
+        if (callback != null) {
+            callback.accept(host);
+        }
     }
 
     @Override
