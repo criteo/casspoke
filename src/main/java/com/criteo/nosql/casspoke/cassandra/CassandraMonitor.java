@@ -69,7 +69,6 @@ public class CassandraMonitor implements AutoCloseable {
                     .withBoolean(DefaultDriverOption.SOCKET_KEEP_ALIVE, true)
                     .withDuration(DefaultDriverOption.REQUEST_TIMEOUT, Duration.ofMillis(timeoutInMs))
                     .withBoolean(DefaultDriverOption.SOCKET_REUSE_ADDRESS, true)
-                    .withInt(DefaultDriverOption.SOCKET_LINGER_INTERVAL, timeoutInMs)
                     .build();
 
             final CqlSessionBuilder sessionBuilder = CqlSession.builder()
