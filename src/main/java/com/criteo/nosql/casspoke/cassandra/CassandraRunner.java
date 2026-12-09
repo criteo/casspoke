@@ -112,14 +112,24 @@ public class CassandraRunner implements AutoCloseable, Runnable {
             return;
         }
 
-        // Dispose old monitors
+        // Dispose old monitors, and the ones that could not be created so they are retried
         services.forEach((service, addresses) -> {
-            if (!Objects.equals(addresses, new_services.get(service))) {
-                logger.info("{} has changed, its monitor will be disposed.", service);
-                monitors.remove(service)
-                        .ifPresent(mon -> mon.close());
-                metrics.remove(service)
-                        .close();
+            final boolean changed = !Objects.equals(addresses, new_services.get(service));
+            final boolean failed = !addresses.isEmpty() && !monitors.getOrDefault(service, Optional.empty()).isPresent();
+            if (changed || failed) {
+                if (changed) {
+                    logger.info("{} has changed, its monitor will be disposed.", service);
+                } else {
+                    logger.info("{} has no monitor, its creation will be retried.", service);
+                }
+                final Optional<CassandraMonitor> monitor = monitors.remove(service);
+                if (monitor != null) {
+                    monitor.ifPresent(mon -> mon.close());
+                }
+                final CassandraMetrics metric = metrics.remove(service);
+                if (metric != null) {
+                    metric.close();
+                }
             }
         });
 
@@ -133,7 +143,7 @@ public class CassandraRunner implements AutoCloseable, Runnable {
         final Optional<AuthProvider> finalAuthProvider = authProvider;
 
         new_services.forEach((service, new_addresses) -> {
-            if (!Objects.equals(services.get(service), new_addresses)) {
+            if (!monitors.containsKey(service)) {
                 logger.info("A new Monitor for {} will be created.", service);
                 CassandraMetrics cassMetrics = new CassandraMetrics(service);
                 monitors.put(service, CassandraMonitor.fromNodes(!Collections.disjoint(service.getTags(), tagsWithSsl),

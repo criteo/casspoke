@@ -56,6 +56,7 @@ public class CassandraMonitor implements AutoCloseable {
             return Optional.empty();
         }
 
+        CqlSession session = null;
         try {
             // Same settings as with driver 3.x. Driver 4.x has no min/max pool size
             // (1..2 in 3.x) nor pool timeout: the pool has a fixed size of 1.
@@ -83,13 +84,22 @@ public class CassandraMonitor implements AutoCloseable {
                 sessionBuilder.withSslContext(SSLContext.getDefault());
             }
 
-            final CqlSession session = sessionBuilder.build();
+            session = sessionBuilder.build();
             final WhiteLBPolicy lbPolicy = (WhiteLBPolicy) session.getContext()
                     .getLoadBalancingPolicy(DriverExecutionProfile.DEFAULT_NAME);
             lbPolicy.setOnHostRemoved(onHostRemoval);
             return Optional.of(new CassandraMonitor(service, session, lbPolicy, timeoutInMs));
         } catch (Exception e) {
             logger.error("Cannot create connection to cluster", e);
+            // The session may be built while the monitor is not (preparing its
+            // statements failed): close it, or its pools keep reconnecting
+            if (session != null) {
+                try {
+                    session.close();
+                } catch (Exception closeError) {
+                    logger.warn("Cannot close the session", closeError);
+                }
+            }
             return Optional.empty();
         }
 
