@@ -37,6 +37,12 @@ app:
   # username: user
   # Optional: password used to auth to cassandra
   # password: password
+  # Optional: table written to measure the set latency, instead of system_traces.events
+  # (only superusers can access it from Cassandra 5). Created if missing, enabled by setting the keyspace.
+  # keyspace: casspoke
+  # table: monitoring
+  # Optional: replicas per datacenter of the keyspace when casspoke creates it
+  # replicationFactor: 3
 
 discovery:
   dns:
@@ -54,6 +60,14 @@ discovery:
 #      #- cassandra
 
 ```
+
+### Probe table permissions
+
+When `keyspace` is set (`table` defaults to `monitoring`), casspoke creates what is missing at startup:
+the keyspace with `NetworkTopologyStrategy` and `replicationFactor` replicas in each datacenter
+existing at that time, then the table. The casspoke user needs:
+- `CREATE ON ALL KEYSPACES` to let casspoke create the keyspace. Cassandra then grants it all permissions on it.
+- or only `MODIFY` on the table, when an admin created it beforehand.
 
 ## How to build
 At the root of the project, just do a

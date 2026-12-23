@@ -20,6 +20,7 @@ public class CassandraRunner implements AutoCloseable, Runnable {
     private final long measurementPeriodInMs;
     private final long refreshDiscoveryPeriodInMs;
     private final List<String> tagsWithSsl;
+    private final Optional<ProbeTable> probeTable;
 
     protected Map<Service, Set<InetSocketAddress>> services;
     protected final Map<Service, Optional<CassandraMonitor>> monitors;
@@ -35,6 +36,7 @@ public class CassandraRunner implements AutoCloseable, Runnable {
             this.tagsWithSsl = Collections.singletonList("ssl");
         }
         else this.tagsWithSsl = cfg.getTagsWithSsl();
+        this.probeTable = ProbeTable.fromAppConfig(cfg.getApp());
 
         this.services = Collections.emptyMap();
         this.monitors = new HashMap<>();
@@ -151,7 +153,8 @@ public class CassandraRunner implements AutoCloseable, Runnable {
                                                                  service,
                                                                  new_addresses,
                                                                  timeoutInMs,
-                                                                 finalAuthProvider));
+                                                                 finalAuthProvider,
+                                                                 probeTable));
                 metrics.computeIfAbsent(service, CassandraMetrics::new);
             }
         });

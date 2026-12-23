@@ -23,6 +23,9 @@ import java.util.*;
 public class CassandraMonitor implements AutoCloseable {
     private static final Logger logger = LoggerFactory.getLogger(CassandraMonitor.class);
 
+    private static final String SYSTEM_TRACES_INSERT = "INSERT INTO system_traces.events (session_id, event_id, activity, source)" +
+                                                       "VALUES (?, now(), 'casspoke set latency measure', '127.0.0.1' ) USING TTL 60 ;";
+
     private final Service service;
     private final WhiteLBPolicy lbPolicy;
     private final int timeoutInMs;
@@ -31,13 +34,15 @@ public class CassandraMonitor implements AutoCloseable {
     private final BoundStatement setRequest;
     private final BoundStatement getRequest;
 
-    private CassandraMonitor(final Service service, final CqlSession session, final WhiteLBPolicy lbPolicy, final int timeoutInMs) {
+    private CassandraMonitor(final Service service, final CqlSession session, final WhiteLBPolicy lbPolicy, final int timeoutInMs,
+                             final Optional<ProbeTable> probeTable) {
         this.service = service;
         this.session = session;
         this.lbPolicy = lbPolicy;
         this.timeoutInMs = timeoutInMs;
-        this.setRequest = this.session.prepare("INSERT INTO system_traces.events (session_id, event_id, activity, source)" +
-                                                "VALUES (?, now(), 'casspoke set latency measure', '127.0.0.1' ) USING TTL 60 ;")
+        probeTable.ifPresent(table -> table.ensureExists(session));
+        final String insertStatement = probeTable.map(ProbeTable::insertStatement).orElse(SYSTEM_TRACES_INSERT);
+        this.setRequest = this.session.prepare(insertStatement)
                 .bind(this.sessionId)
                 .setConsistencyLevel(DefaultConsistencyLevel.ONE);
 
@@ -50,7 +55,8 @@ public class CassandraMonitor implements AutoCloseable {
                                                        final Service service,
                                                        Set<InetSocketAddress> endPoints,
                                                        int timeoutInMs,
-                                                       Optional<AuthProvider> authProvider) {
+                                                       Optional<AuthProvider> authProvider,
+                                                       Optional<ProbeTable> probeTable) {
         if (endPoints.isEmpty()) {
             return Optional.empty();
         }
@@ -86,11 +92,11 @@ public class CassandraMonitor implements AutoCloseable {
             session = sessionBuilder.build();
             final WhiteLBPolicy lbPolicy = (WhiteLBPolicy) session.getContext()
                     .getLoadBalancingPolicy(DriverExecutionProfile.DEFAULT_NAME);
-            return Optional.of(new CassandraMonitor(service, session, lbPolicy, timeoutInMs));
+            return Optional.of(new CassandraMonitor(service, session, lbPolicy, timeoutInMs, probeTable));
         } catch (Exception e) {
             logger.error("Cannot create connection to cluster", e);
-            // The session may be built while the monitor is not (preparing its
-            // statements failed): close it, or its pools keep reconnecting
+            // The session may be built while the monitor is not (creating the probe
+            // table or preparing its statements failed): close it, or its pools keep reconnecting
             if (session != null) {
                 try {
                     session.close();
