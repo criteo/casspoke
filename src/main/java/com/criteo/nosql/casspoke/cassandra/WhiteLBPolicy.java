@@ -3,17 +3,13 @@ package com.criteo.nosql.casspoke.cassandra;
 import com.datastax.oss.driver.api.core.context.DriverContext;
 import com.datastax.oss.driver.api.core.loadbalancing.LoadBalancingPolicy;
 import com.datastax.oss.driver.api.core.loadbalancing.NodeDistance;
-import com.datastax.oss.driver.api.core.metadata.EndPoint;
 import com.datastax.oss.driver.api.core.metadata.Node;
 import com.datastax.oss.driver.api.core.session.Request;
 import com.datastax.oss.driver.api.core.session.Session;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Consumer;
 
 
 /**
@@ -28,20 +24,11 @@ import java.util.function.Consumer;
  */
 public class WhiteLBPolicy implements LoadBalancingPolicy {
 
-    private static final Logger logger = LoggerFactory.getLogger(WhiteLBPolicy.class);
-
     // TODO: It is clearly NOT thread safe !!!
     public final AtomicReference<Node> theLastTargetedHost = new AtomicReference<>();
 
     private final List<Node> liveHosts = new ArrayList<>();
     private final AtomicInteger index = new AtomicInteger();
-    // Last known address of each node. Driver 4.x keeps the same Node when its
-    // IP changes (it is keyed by host_id) and never calls onRemove for it.
-    private final Map<Node, EndPoint> endPoints = new HashMap<>();
-    // volatile: set by the main thread after the session is built, read by the
-    // driver admin thread in onUp/onRemove. Without it, the admin thread may
-    // never see the callback and would silently skip clearing the metrics.
-    private volatile Consumer<Node> onHostRemoved;
     // volatile: set in init and read in onAdd, which takes no lock, both
     // called by driver admin threads.
     private volatile DistanceReporter distanceReporter;
@@ -51,14 +38,9 @@ public class WhiteLBPolicy implements LoadBalancingPolicy {
      * fashion (on all the hosts of the Cassandra cluster).
      * <p/>
      * Driver 4.x instantiates the policy itself, by reflection, with this
-     * signature. The removal callback is set afterwards with
-     * {@link #setOnHostRemoved(Consumer)}.
+     * signature.
      */
     public WhiteLBPolicy(DriverContext context, String profileName) {
-    }
-
-    public void setOnHostRemoved(Consumer<Node> onHostRemoved) {
-        this.onHostRemoved = onHostRemoved;
     }
 
     /**
@@ -70,7 +52,6 @@ public class WhiteLBPolicy implements LoadBalancingPolicy {
         this.distanceReporter = distanceReporter;
         for (Node node : nodes.values()) {
             distanceReporter.setDistance(node, NodeDistance.LOCAL);
-            endPoints.put(node, node.getEndPoint());
         }
         this.liveHosts.addAll(nodes.values());
         this.index.set(0);
@@ -101,22 +82,10 @@ public class WhiteLBPolicy implements LoadBalancingPolicy {
         return new ArrayDeque<>(Collections.singleton(host));
     }
 
-    /**
-     * A node that comes back up with another address is handled like a removal
-     * of its old address, as driver 3.x did (it removed the old host).
-     */
     @Override
-    public void onUp(Node host) {
-        final EndPoint previous;
-        synchronized (this) {
-            if (!liveHosts.contains(host)) {
-                liveHosts.add(host);
-            }
-            previous = endPoints.put(host, host.getEndPoint());
-        }
-        if (previous != null && !previous.equals(host.getEndPoint())) {
-            logger.info("Node {} changed address from {} to {}", host.getHostId(), previous, host.getEndPoint());
-            notifyRemoved(host);
+    synchronized public void onUp(Node host) {
+        if (!liveHosts.contains(host)) {
+            liveHosts.add(host);
         }
     }
 
@@ -134,17 +103,6 @@ public class WhiteLBPolicy implements LoadBalancingPolicy {
     @Override
     public void onRemove(Node host) {
         onDown(host);
-        synchronized (this) {
-            endPoints.remove(host);
-        }
-        notifyRemoved(host);
-    }
-
-    private void notifyRemoved(Node host) {
-        final Consumer<Node> callback = onHostRemoved;
-        if (callback != null) {
-            callback.accept(host);
-        }
     }
 
     @Override

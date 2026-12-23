@@ -5,7 +5,6 @@ import com.criteo.nosql.casspoke.discovery.IDiscovery;
 import com.criteo.nosql.casspoke.discovery.Service;
 import com.datastax.oss.driver.api.core.auth.AuthProvider;
 import com.datastax.oss.driver.api.core.auth.ProgrammaticPlainTextAuthProvider;
-import com.datastax.oss.driver.api.core.metadata.Node;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -126,6 +125,9 @@ public class CassandraRunner implements AutoCloseable, Runnable {
                 if (monitor != null) {
                     monitor.ifPresent(mon -> mon.close());
                 }
+            }
+            // Kept when only the monitor is rebuilt: poke() removes the stale series
+            if (!new_services.containsKey(service)) {
                 final CassandraMetrics metric = metrics.remove(service);
                 if (metric != null) {
                     metric.close();
@@ -145,13 +147,12 @@ public class CassandraRunner implements AutoCloseable, Runnable {
         new_services.forEach((service, new_addresses) -> {
             if (!monitors.containsKey(service)) {
                 logger.info("A new Monitor for {} will be created.", service);
-                CassandraMetrics cassMetrics = new CassandraMetrics(service);
                 monitors.put(service, CassandraMonitor.fromNodes(!Collections.disjoint(service.getTags(), tagsWithSsl),
                                                                  service,
                                                                  new_addresses,
                                                                  timeoutInMs,
-                                                                 (Node host) -> cassMetrics.clear(), finalAuthProvider));
-                metrics.put(service, cassMetrics);
+                                                                 finalAuthProvider));
+                metrics.computeIfAbsent(service, CassandraMetrics::new);
             }
         });
 
