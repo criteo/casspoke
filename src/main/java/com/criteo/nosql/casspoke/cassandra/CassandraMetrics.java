@@ -5,8 +5,10 @@ import io.prometheus.client.Gauge;
 import io.prometheus.client.Summary;
 import com.datastax.oss.driver.api.core.metadata.Node;
 
-import java.net.InetSocketAddress;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 public class CassandraMetrics implements AutoCloseable
 {
@@ -30,22 +32,30 @@ public class CassandraMetrics implements AutoCloseable
             .register();
 
     private final String clusterName;
+    private final Set<NodeLabels> publishedNodes = new HashSet<>();
 
     public CassandraMetrics(final Service service) {
         this.clusterName = service.getClusterName();
     }
 
     public void updateAvailability(Map<Node, Boolean> availabilities) {
+        final Set<NodeLabels> currentNodes = new HashSet<>();
         availabilities.forEach((host, availability) -> {
-            UP      .labels(clusterName, address(host), host.getRack(), host.getDatacenter(), host.getHostId().toString())
+            final NodeLabels node = new NodeLabels(host);
+            currentNodes.add(node);
+            UP      .labels(node.forUp(clusterName))
                     .set(availability ? 1 : 0);
         });
+        publishedNodes.addAll(currentNodes);
+        removeNodesNotIn(currentNodes);
     }
 
     public void updateGetLatency(final Map<Node, Long> latencies)
     {
         latencies.forEach((host, latency) -> {
-            LATENCY .labels(clusterName, address(host), host.getRack(), "get", host.getDatacenter(), host.getHostId().toString())
+            final NodeLabels node = new NodeLabels(host);
+            publishedNodes.add(node);
+            LATENCY .labels(node.forLatency(clusterName, "get"))
                     .observe(latency);
         });
     }
@@ -53,23 +63,30 @@ public class CassandraMetrics implements AutoCloseable
     public void updateSetLatency(final Map<Node, Long> latencies)
     {
         latencies.forEach((host, latency) -> {
-            LATENCY .labels(clusterName, address(host), host.getRack(), "set", host.getDatacenter(), host.getHostId().toString())
+            final NodeLabels node = new NodeLabels(host);
+            publishedNodes.add(node);
+            LATENCY .labels(node.forLatency(clusterName, "set"))
                     .observe(latency);
         });
     }
 
-    // Same value as driver 3.x Host.getAddress(): the IP of the node's endpoint
-    private static String address(Node host) {
-        return ((InetSocketAddress) host.getEndPoint().resolve()).getAddress().getHostAddress();
+    private void removeNodesNotIn(Set<NodeLabels> currentNodes) {
+        publishedNodes.removeIf(node -> {
+            if (currentNodes.contains(node)) {
+                return false;
+            }
+            UP.remove(node.forUp(clusterName));
+            LATENCY.remove(node.forLatency(clusterName, "get"));
+            LATENCY.remove(node.forLatency(clusterName, "set"));
+            return true;
+        });
+    }
+
+    private void removeAllNodes() {
+        removeNodesNotIn(Collections.emptySet());
     }
 
     public void close() {
-        // FIXME we should remove only metrics with the label cluster=clustername
-        clear();
-    }
-
-    public static void clear() {
-        UP.clear();
-        LATENCY.clear();
+        removeAllNodes();
     }
 }

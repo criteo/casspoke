@@ -19,7 +19,6 @@ import javax.net.ssl.SSLContext;
 import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.*;
-import java.util.function.Consumer;
 
 public class CassandraMonitor implements AutoCloseable {
     private static final Logger logger = LoggerFactory.getLogger(CassandraMonitor.class);
@@ -50,7 +49,7 @@ public class CassandraMonitor implements AutoCloseable {
     public static Optional<CassandraMonitor> fromNodes(boolean useSsl,
                                                        final Service service,
                                                        Set<InetSocketAddress> endPoints,
-                                                       int timeoutInMs, Consumer<Node> onHostRemoval,
+                                                       int timeoutInMs,
                                                        Optional<AuthProvider> authProvider) {
         if (endPoints.isEmpty()) {
             return Optional.empty();
@@ -87,7 +86,6 @@ public class CassandraMonitor implements AutoCloseable {
             session = sessionBuilder.build();
             final WhiteLBPolicy lbPolicy = (WhiteLBPolicy) session.getContext()
                     .getLoadBalancingPolicy(DriverExecutionProfile.DEFAULT_NAME);
-            lbPolicy.setOnHostRemoved(onHostRemoval);
             return Optional.of(new CassandraMonitor(service, session, lbPolicy, timeoutInMs));
         } catch (Exception e) {
             logger.error("Cannot create connection to cluster", e);
